@@ -17,11 +17,16 @@ const TITLE: &str = "rpt-rs Report Exporter";
 
 /// Open the window and run until it is closed.
 pub fn run() -> Result<(), String> {
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(TITLE)
+        .with_inner_size([760.0, 820.0])
+        .with_min_inner_size([560.0, 480.0]);
+    // On macOS the Dock shows the bundle's AppIcon.icns. Without an (empty) icon here, eframe swaps it
+    // for egui's default "e" icon at runtime; an empty IconData tells it to leave the OS icon alone.
+    #[cfg(target_os = "macos")]
+    let viewport = viewport.with_icon(egui::IconData::default());
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(TITLE)
-            .with_inner_size([760.0, 820.0])
-            .with_min_inner_size([560.0, 480.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(TITLE, options, Box::new(|_cc| Ok(Box::new(App::new()))))

@@ -54,6 +54,9 @@ jobs:
           APP="$T/rpt-rs Report Exporter.app"
           ls -la "$APP/Contents" "$APP/Contents/MacOS" "$APP/Contents/Resources"
           codesign --verify --strict --verbose=2 "$APP"
+          # The Finder/Dock icon: named in Info.plist and present as a real .icns.
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$APP/Contents/Info.plist")" = AppIcon ]
+          file "$APP/Contents/Resources/AppIcon.icns" | grep -qi 'icon'
           for b in rpt-gui rpt-render; do
             file "$APP/Contents/MacOS/$b"
             file "$APP/Contents/MacOS/$b" | grep -q 'arm64'

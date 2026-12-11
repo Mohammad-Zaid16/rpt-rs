@@ -50,6 +50,16 @@ strip -x "$APP/Contents/MacOS/rpt-gui" "$APP/Contents/MacOS/rpt-render"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@BUNDLE_ID@/$BUNDLE_ID/g" \
   packaging/macos/Info.plist >"$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
+# The icon: every size macOS asks for, cut from the 1024 px source (packaging/macos/make-icon.ps1
+# draws it). sips and iconutil ship with macOS.
+ICONSET="$(mktemp -d)/AppIcon.iconset"
+mkdir -p "$ICONSET"
+for s in 16 32 128 256 512; do
+  sips -z "$s" "$s" packaging/macos/AppIcon.png --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
+  sips -z "$((s * 2))" "$((s * 2))" packaging/macos/AppIcon.png --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
+done
+iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+rm -rf "$(dirname "$ICONSET")"
 cp LICENSE "$APP/Contents/Resources/"
 [[ -f THIRD-PARTY-NOTICES.md ]] && cp THIRD-PARTY-NOTICES.md "$APP/Contents/Resources/"
 
