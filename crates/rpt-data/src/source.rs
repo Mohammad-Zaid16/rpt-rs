@@ -517,6 +517,10 @@ pub enum DbError<E: std::error::Error + 'static> {
         #[source]
         source: E,
     },
+    /// The connection settings cannot be used as given (for example a TLS mode that could silently
+    /// fall back to plaintext, or an unreadable certificate file). Nothing was attempted.
+    #[error("invalid connection settings: {0}")]
+    Settings(String),
     /// Preparing or executing a query failed. As [`Connect`](DbError::Connect), the driver's error
     /// is the source rather than part of this message.
     #[error("query failed{}", label_suffix(.label))]
@@ -575,7 +579,7 @@ impl<E: std::error::Error + 'static> DbError<E> {
                 *label = source_label.map(str::to_string);
                 *sql = statement.map(str::to_string);
             }
-            DbError::NoQuery(_) => {}
+            DbError::NoQuery(_) | DbError::Settings(_) => {}
         }
         self
     }

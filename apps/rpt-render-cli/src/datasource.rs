@@ -489,6 +489,51 @@ fn log_query(
     }
 }
 
+/// Log how a PostgreSQL SQL Command was adapted and bound: each dialect adaptation (the documented
+/// `CALL` rule) at NORMAL so the rewrite is never silent, each `$n` ↔ `{?Name}` binding at VERBOSE,
+/// and any placeholder that could not be bound as an error-level warning (the driver then refuses the
+/// query rather than sending `{?…}` to the server).
+#[cfg(feature = "db-postgres")]
+fn log_command_params(qid: usize, query: &rpt_query::SqlQuery, log: &crate::applog::Log) {
+    for note in &query.adaptations {
+        log.info(Comp::Data, format!("[query {qid}] {note}"));
+    }
+    if log.is_verbose() {
+        for (i, b) in query.binds.iter().enumerate() {
+            log.detail(
+                Comp::Data,
+                format!(
+                    "[query {qid}] bind ${} = {{?{}}} {:?} (sent as a typed parameter)",
+                    i + 1,
+                    b.name,
+                    b.value
+                ),
+            );
+        }
+    }
+    for e in &query.command_param_errors {
+        log.warn(Comp::Data, format!("[query {qid}] {e}"));
+    }
+}
+
+/// Whether a `postgres://` URL points at this machine (where an unencrypted connection never leaves
+/// it). Anything not recognisably local counts as remote.
+#[cfg(feature = "db-postgres")]
+fn is_local_url(url: &str) -> bool {
+    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = after_scheme.split(['/', '?']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1" | ""
+    )
+}
+
 #[cfg(feature = "db-postgres")]
 fn fetch_scope_postgres(
     database: &rpt_reader::model::Database,
@@ -528,6 +573,23 @@ fn fetch_scope_postgres(
         Comp::Data,
         "connecting to PostgreSQL (blocks until the server responds)…",
     );
+    // Say whether the session is encrypted. An invalid sslmode is reported by `connect` below.
+    if let Ok((_, tls)) = rpt_db_postgres::tls::split_tls(url) {
+        if tls.mode.encrypts() {
+            log.info(
+                Comp::Data,
+                format!("connection: TLS-encrypted (sslmode={})", tls.mode.as_str()),
+            );
+        } else if is_local_url(url) {
+            log.info(Comp::Data, "connection: not encrypted (local server)");
+        } else {
+            log.warn(
+                Comp::Data,
+                "connection: NOT encrypted — add sslmode=require (or verify-full) to the URL for \
+                 a server outside this machine",
+            );
+        }
+    }
     let mut conn = PostgresConn::connect(url)?;
     conn.ping().map_err(|e| RenderError::Db {
         context: "healthcheck (SELECT 1) failed".to_string(),
@@ -543,6 +605,7 @@ fn fetch_scope_postgres(
         format!("healthcheck OK: PostgreSQL {version} ({ping_ms} ms)"),
     );
     log_query(qid, &query, selection, log);
+    log_command_params(qid, &query, log);
     log.info(
         Comp::Data,
         format!(
@@ -902,6 +965,55 @@ mod tests {
         );
     }
 
+    /// The CLI's resolved [`rpt_data::Parameters`] (normalized names, stored defaults, `Null` for a
+    /// declared parameter with no value) reach a PostgreSQL command table as typed binds — the same
+    /// conversion `fetch_scope_postgres` performs — while the SQLite path keeps the command verbatim.
+    #[cfg(feature = "db")]
+    #[test]
+    fn cli_parameters_bind_into_a_postgres_command_table() {
+        use rpt_query::{build_query_full, Date, Dialect, Value};
+        let database = rpt_reader::model::Database {
+            tables: vec![rpt_reader::model::Table {
+                name: "Command".into(),
+                alias: "Command".into(),
+                command_text: Some(
+                    "call sp_rpt_acc_journal({?pCoID}, {?pFromDate}, {?pStatus})".into(),
+                ),
+                data_fields: vec![rpt_reader::model::DbFieldDef {
+                    name: "VoucherNo".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut params = rpt_data::Parameters::new();
+        params.insert("pcoid".into(), Value::Number(1.0));
+        params.insert("pfromdate".into(), Value::Date(Date::new(2026, 7, 1)));
+        params.insert("pstatus".into(), Value::Null);
+        let pairs: Vec<(String, Value)> =
+            params.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+
+        let pg = build_query_full(&database, &[], None, &pairs, Dialect::Postgres).unwrap();
+        assert!(
+            pg.sql
+                .contains(r#"(SELECT * FROM sp_rpt_acc_journal($1, $2, $3)) AS "Command""#),
+            "{}",
+            pg.sql
+        );
+        assert_eq!(pg.binds.len(), 3);
+        assert_eq!(pg.binds[2].value, Value::Null);
+        assert!(pg.command_param_errors.is_empty());
+
+        let lite = build_query_full(&database, &[], None, &pairs, Dialect::Sqlite).unwrap();
+        assert!(
+            lite.sql.contains("(call sp_rpt_acc_journal({?pCoID},"),
+            "{}",
+            lite.sql
+        );
+        assert!(lite.binds.is_empty());
+    }
+
     #[cfg(feature = "db")]
     #[test]
     fn redaction_hides_password_in_both_forms() {
@@ -920,5 +1032,29 @@ mod tests {
             super::redacted_summary("postgres://rpt@db/sales"),
             "postgres://rpt@db/sales"
         );
+    }
+}
+
+#[cfg(all(test, feature = "db-postgres"))]
+mod tls_notice_tests {
+    use super::is_local_url;
+
+    #[test]
+    fn local_hosts_are_recognised_and_everything_else_is_remote() {
+        for url in [
+            "postgres://u:p@localhost:5432/d",
+            "postgres://u@127.0.0.1/d?sslmode=disable",
+            "postgresql://u:p@[::1]:5432/d",
+        ] {
+            assert!(is_local_url(url), "{url}");
+        }
+        for url in [
+            "postgres://u:p@db.example.com:5432/d",
+            "postgres://u:p@10.0.0.5/d",
+            // A password that looks like a host does not fool it.
+            "postgres://u:localhost@db.example.com/d",
+        ] {
+            assert!(!is_local_url(url), "{url}");
+        }
     }
 }

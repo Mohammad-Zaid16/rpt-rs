@@ -48,6 +48,9 @@ pub enum RenderError {
     /// stdout, or a refused overwrite). A synthesized message with no underlying error.
     #[error("output error: {0}")]
     Output(String),
+    /// The Excel workbook (`--xlsx`) could not be built from the rendered document.
+    #[error("Excel export failed")]
+    Xlsx(#[from] rpt_render_xlsx::XlsxError),
     /// The document did not meet the archival standard `--pdfa` asked for, so nothing was written: a
     /// file carrying a conformance claim it does not honour is worse than no file. The unmet
     /// requirements ride in `hint`, one per line, since a document can miss several at once.

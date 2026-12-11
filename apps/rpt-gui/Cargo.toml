@@ -1,0 +1,31 @@
+[package]
+name = "rpt-gui"
+description = "Desktop front end for rpt-render: pick a .rpt, connect to PostgreSQL, enter parameters, export PDF and Excel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["gui"]
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "rpt-gui"
+path = "src/main.rs"
+
+# The window, file dialogs and the in-process pieces (parameter listing, connection test) are built only
+# for the desktop targets the app ships on. Elsewhere the binary compiles to a one-line notice, so the
+# Linux CI jobs that lint the whole workspace never have to build a windowing stack.
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+# Reads the report's declared parameters — the same decoder rpt-render uses.
+rpt-reader = { workspace = true }
+# "Test connection" — the same driver and URL format rpt-render's --db uses.
+rpt-db-postgres = { workspace = true }
+eframe = { workspace = true }
+rfd = { workspace = true }
+
+[lints]
+workspace = true

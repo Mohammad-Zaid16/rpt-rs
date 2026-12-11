@@ -34,6 +34,8 @@
 //! - `--alt <Object>=<text>` — alternate text for a picture or chart; repeatable, and an empty text
 //!   marks the graphic decorative.
 //! - `-o`, `--output <path>` — output file (`-` or omitted = stdout).
+//! - `--xlsx <path>` — also write an Excel workbook from the same render (see [Output](#output));
+//!   with no `-o`, only the workbook is written.
 //! - `-v`/`--verbose`, `-q`/`--quiet` (mutually exclusive), `-h`/`--help`, `-V`/`--version`.
 //!
 //! ## Datasource (`--db`) URL schemes
@@ -229,6 +231,11 @@ OUTPUT:
                            format, so there is no --format flag. The PDF is one self-contained file,
                            safe to pipe, and always overwrites. A .html/.svg/.png path is refused:
                            those formats were removed in 0.4.0.
+        --xlsx <path>      also write an Excel workbook (.xlsx) from the SAME render — one fetch, the
+                           same rows, groups and totals as the PDF. Cells are editable and typed:
+                           numeric and date fields become numbers/dates formatted as the report
+                           prints them. With --xlsx and no -o, only the workbook is written.
+                           Pictures and charts are not exported to the workbook.
 
 LOGGING:
     -v, --verbose          verbose: also log the SQL sent, timings, and push-down decisions
@@ -246,6 +253,9 @@ EXAMPLES:
     # Render from a live database with -v to see the SQL sent and timings
     RPT_DB_URL='postgres://rpt:secret@db.internal:5432/sales' \\
         rpt-render report.rpt --db -o out.pdf -v
+
+    # PDF and Excel from one live fetch
+    rpt-render report.rpt --db -o out.pdf --xlsx out.xlsx
 
     # Use the host's installed faces (this machine's Arial, Calibri, …) instead of the bundled ones
     rpt-render report.rpt --system-fonts -o out.pdf
@@ -335,6 +345,8 @@ struct Cli {
     params: Vec<(String, String)>,
     locale: Option<String>,
     output: Option<String>,
+    /// `--xlsx <path>`: also write an Excel workbook from the same render.
+    xlsx: Option<String>,
     level: Level,
 
     /// `--list-sources`: print the report's live data sources + the env var to set for each, then exit.
@@ -559,6 +571,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Cli>, String>
     let mut params: Vec<(String, String)> = Vec::new();
     let mut locale: Option<String> = None;
     let mut output: Option<String> = None;
+    let mut xlsx: Option<String> = None;
     let mut verbose = false;
     let mut quiet = false;
     let mut system_fonts = false;
@@ -615,6 +628,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Cli>, String>
                 }
             }
             "-o" | "--output" => output = Some(take("--output")?),
+            "--xlsx" => xlsx = Some(take("--xlsx")?),
             "-v" | "--verbose" => verbose = true,
             "-q" | "--quiet" => quiet = true,
             other if other.starts_with('-') && other != "-" => {
@@ -674,6 +688,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Cli>, String>
         params,
         locale,
         output,
+        xlsx,
         level,
         list_sources,
         system_fonts,
@@ -705,17 +720,24 @@ fn run(cli: &Cli, log: &Log) -> Result<(), RenderError> {
     }
 
     // Resolve output destination + format first, so we can report them up front.
-    let dest = resolve_output(cli)?;
+    // `--xlsx` without `-o` asks for the workbook alone: no PDF, rather than PDF bytes on stdout.
+    let dest = match (&cli.output, &cli.xlsx) {
+        (None, Some(_)) => None,
+        _ => Some(resolve_output(cli)?),
+    };
+    let xlsx = resolve_xlsx(cli)?;
+    let mut targets: Vec<String> = Vec::new();
+    match &dest {
+        Some(Dest::File(p)) => targets.push(format!("{p} (PDF)")),
+        Some(Dest::Stdout) => targets.push("stdout (PDF)".to_string()),
+        None => {}
+    }
+    if let Some(x) = &xlsx {
+        targets.push(format!("{x} (Excel)"));
+    }
     log.info(
         Comp::Render,
-        format!(
-            "rendering {:?} → {} (PDF)",
-            cli.input,
-            match &dest {
-                Dest::File(p) => p.as_str(),
-                Dest::Stdout => "stdout",
-            }
-        ),
+        format!("rendering {:?} → {}", cli.input, targets.join(" + ")),
     );
     if !report.subreports.is_empty() {
         log.detail(
@@ -829,7 +851,14 @@ fn run(cli: &Cli, log: &Log) -> Result<(), RenderError> {
     // `doc.diagnostics`) followed by layout/render's — into the CLI's channels and summary count.
     report_diagnostics(data_diagnostics.iter().chain(&doc.diagnostics), log);
 
-    output::write_output(&dest, &doc, &cli.pdf_options(semantics), log)?;
+    if let Some(dest) = &dest {
+        output::write_output(dest, &doc, &cli.pdf_options(semantics), log)?;
+    }
+    // The workbook is built from the same laid-out document as the PDF: same rows, same groups and
+    // totals, one fetch.
+    if let Some(path) = &xlsx {
+        output::write_xlsx(path, &doc, report, render_locale, log)?;
+    }
 
     // End-of-run summary (always, unless quiet): selected rows → pages, wall-clock, warning count.
     let warns = log.warning_count();
@@ -921,9 +950,41 @@ fn resolve_output(cli: &Cli) -> Result<Dest, RenderError> {
                     ext.to_ascii_uppercase()
                 )));
             }
+            if path_has_ext(path, "xlsx") {
+                return Err(RenderError::Output(format!(
+                    "refusing to write PDF bytes to {path:?}: -o writes the PDF. Use --xlsx {path:?} \
+                     for an Excel workbook (with or without -o <file.pdf>)."
+                )));
+            }
             Ok(Dest::File(path.to_string()))
         }
     }
+}
+
+fn path_has_ext(path: &str, ext: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+/// Resolve `--xlsx`: a file path (a workbook is binary and multi-part, so there is no stdout form),
+/// never the same file as the PDF.
+fn resolve_xlsx(cli: &Cli) -> Result<Option<String>, RenderError> {
+    let Some(path) = cli.xlsx.as_deref() else {
+        return Ok(None);
+    };
+    if path == "-" {
+        return Err(RenderError::Output(
+            "--xlsx needs a file path; an Excel workbook cannot be written to stdout".to_string(),
+        ));
+    }
+    if cli.output.as_deref() == Some(path) {
+        return Err(RenderError::Output(format!(
+            "-o and --xlsx both name {path:?}; give the PDF and the workbook different files"
+        )));
+    }
+    Ok(Some(path.to_string()))
 }
 
 /// Resolve the effective render locale from `--locale` / the host environment (see [`locale`]),

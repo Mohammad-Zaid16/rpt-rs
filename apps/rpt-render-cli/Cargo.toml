@@ -21,6 +21,8 @@ rpt-formula = { workspace = true }
 rpt-data = { workspace = true }
 rpt-pages = { workspace = true }
 rpt-render = { workspace = true }
+# `--xlsx`: the Excel workbook, built from the same laid-out pages the PDF is drawn from.
+rpt-render-xlsx = { workspace = true }
 thiserror = { workspace = true }
 # Live-DB path for the CLI (`--db`). Native-only; each driver crate pulls its client. Gated so the
 # default (native) build renders from a live DB while a `--no-default-features` build stays DB-free.
@@ -32,6 +34,9 @@ rpt-db-sqlite = { workspace = true, optional = true }
 # Drives the built binary against a committed fixture (flag plumbing, refusals, and CLI-vs-library
 # agreement), so the app's own surface is covered without a helper in the shipping build.
 rpt-test-support = { workspace = true }
+# Opens the `--xlsx` workbook (an OOXML zip) to check what landed in it; already in the tree through
+# rust_xlsxwriter, so no new crate is compiled.
+zip = { workspace = true }
 
 [features]
 # The `db-*` features compile the CLI's live-DB backends and the driver-error `From` impls on the

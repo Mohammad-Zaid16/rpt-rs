@@ -1,0 +1,118 @@
+# Build the Apple Silicon "rpt-rs Report Exporter.app" on a GitHub-hosted Mac, test the packaged app,
+# and upload it as a downloadable artifact.
+#
+# Runs on a push to a `release/**` branch (so it works in a fork, where a manual-only workflow cannot be
+# started until it exists on the default branch) and on demand from the Actions tab. It does not
+# change the existing CI.
+#
+# The app is ad-hoc signed: it runs, but a downloaded copy is quarantined by Gatekeeper until it is
+# signed with a Developer ID and notarized (see packaging/macos/build-app.sh).
+name: macos-app
+
+on:
+  push:
+    branches: ["release/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-app-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app:
+    runs-on: macos-latest # Apple Silicon (arm64)
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+      - name: Runner
+        run: |
+          uname -m
+          sw_vers
+          rustc -vV
+      - name: Test the export, TLS and GUI crates natively
+        run: cargo test -p rpt-render-xlsx -p rpt-render-cli -p rpt-gui -p rpt-db-postgres
+      - name: Build the app
+        run: bash packaging/macos/build-app.sh
+      # Prove the bundle is self-contained: unzip it into a fresh folder and drive it with a PATH that
+      # has no Rust, Cargo or Node, as on an end user's Mac.
+      - name: Smoke-test the packaged app
+        shell: bash
+        run: |
+          set -euo pipefail
+          FIXTURE="$PWD/tests/fixtures/reports/benbrahim777/China Orders, Grouped.rpt"
+          T="$RUNNER_TEMP/smoke"; rm -rf "$T"; mkdir -p "$T/out"
+          ditto -x -k dist/*.zip "$T"
+          APP="$T/rpt-rs Report Exporter.app"
+          ls -la "$APP/Contents" "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          codesign --verify --strict --verbose=2 "$APP"
+          for b in rpt-gui rpt-render; do
+            file "$APP/Contents/MacOS/$b"
+            file "$APP/Contents/MacOS/$b" | grep -q 'arm64'
+          done
+          export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+          # (/usr/bin/python3 is only an Xcode installer stub on a clean Mac; the app never calls it.)
+          for tool in cargo rustc rustup node; do
+            if command -v "$tool" >/dev/null 2>&1; then
+              echo "unexpected $tool on the smoke PATH" >&2; exit 1
+            fi
+          done
+          cd "$T"
+
+          echo "== PDF + Excel from the bundled renderer (saved data, no database)"
+          "$APP/Contents/MacOS/rpt-render" "$FIXTURE" --saved \
+            -o "$T/out/report.pdf" --xlsx "$T/out/report.xlsx"
+          head -c 5 "$T/out/report.pdf" | grep -q '%PDF-'
+          head -c 2 "$T/out/report.xlsx" | grep -q 'PK'
+          unzip -p "$T/out/report.xlsx" xl/sharedStrings.xml | grep -q 'Grand Total'
+          unzip -p "$T/out/report.xlsx" xl/worksheets/sheet1.xml | grep -q '<v>12526.5</v>'
+          ls -l "$T/out"
+
+          echo "== A database password never reaches the log"
+          rc=0
+          RPT_DB_URL='postgres://probe:Sm0keSecretPw@127.0.0.1:1/none?connect_timeout=3' \
+            "$APP/Contents/MacOS/rpt-render" "$FIXTURE" --db \
+            --xlsx "$T/out/db.xlsx" >"$T/db.log" 2>&1 || rc=$?
+          cat "$T/db.log"
+          [ "$rc" -ne 0 ] || { echo "expected the unreachable database to fail" >&2; exit 1; }
+          grep -q 'probe:\*\*\*@' "$T/db.log"
+          if grep -q 'Sm0keSecretPw' "$T/db.log"; then echo "password leaked into the log" >&2; exit 1; fi
+
+          echo "== The GUI starts and stays up"
+          "$APP/Contents/MacOS/rpt-gui" >"$T/gui.log" 2>&1 &
+          pid=$!
+          sleep 10
+          if kill -0 "$pid" 2>/dev/null; then
+            kill "$pid"
+            wait "$pid" 2>/dev/null || true
+            echo "GUI launched and ran for 10 s"
+          else
+            code=0
+            wait "$pid" || code=$?
+            cat "$T/gui.log"
+            # Hosted Apple Silicon runners are VMs without GPU access. If the only failure is creating
+            # the OpenGL context, the binary itself loaded and ran (it printed the error); report it
+            # as a runner limitation rather than an app failure. Any other early exit fails the job.
+            if grep -qiE 'opengl|glutin|gl context|no suitable' "$T/gui.log"; then
+              echo "::warning::rpt-gui loaded but could not open an OpenGL window on this runner (no GPU in the VM). Confirm the window on a real Mac."
+            else
+              echo "rpt-gui exited during startup (exit $code)" >&2
+              exit 1
+            fi
+          fi
+          echo "packaged app OK"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rpt-rs-Report-Exporter-macos-arm64
+          path: dist/*.zip
+          if-no-files-found: error
+          compression-level: 0 # already a zip
+          retention-days: 30
