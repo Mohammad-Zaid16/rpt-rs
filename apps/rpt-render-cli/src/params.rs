@@ -250,9 +250,16 @@ fn coerce(kind: Vk, s: &str) -> Result<Value, String> {
         Vk::DateParameter => parse_date(s).map(Value::Date),
         Vk::TimeParameter => parse_time(s).map(Value::Time),
         Vk::DateTimeParameter => {
-            let (d, t) = s
-                .split_once(['T', ' '])
-                .ok_or_else(|| format!("{s:?} is not a datetime (YYYY-MM-DDTHH:MM:SS)"))?;
+            if let Some(a) = crystal_literal(s, "DateTime") {
+                return match a.as_slice() {
+                    [y, mo, d, h, mi, sec] => Ok(Value::DateTime(
+                        civil_date(*y, *mo, *d).ok_or_else(|| bad_datetime(s))?,
+                        civil_time(*h, *mi, *sec).ok_or_else(|| bad_datetime(s))?,
+                    )),
+                    _ => Err(bad_datetime(s)),
+                };
+            }
+            let (d, t) = s.split_once(['T', ' ']).ok_or_else(|| bad_datetime(s))?;
             Ok(Value::DateTime(parse_date(d)?, parse_time(t)?))
         }
         // StringParameter and any Other kind: pass through verbatim.
@@ -260,8 +267,42 @@ fn coerce(kind: Vk, s: &str) -> Result<Value, String> {
     }
 }
 
-/// Parse an ISO `YYYY-MM-DD` date.
+/// The integer arguments of a Crystal literal `Name(a, b, …)` (name case-insensitive), the form a
+/// report stores its date/time parameter values in — `Date(2026,07,01)`, `Time(9,41,30)`,
+/// `DateTime(2026,07,01,09,41,30)`. `None` when `s` is not that literal.
+fn crystal_literal(s: &str, name: &str) -> Option<Vec<i64>> {
+    let s = s.trim();
+    let head = s.get(..name.len())?;
+    if !head.eq_ignore_ascii_case(name) {
+        return None;
+    }
+    let args = s[name.len()..]
+        .trim_start()
+        .strip_prefix('(')?
+        .strip_suffix(')')?;
+    args.split(',').map(|a| a.trim().parse().ok()).collect()
+}
+
+fn civil_date(y: i64, m: i64, d: i64) -> Option<Date> {
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(Date::new(i32::try_from(y).ok()?, m as u8, d as u8))
+}
+
+fn civil_time(h: i64, m: i64, s: i64) -> Option<Time> {
+    ((0..24).contains(&h) && (0..60).contains(&m) && (0..60).contains(&s))
+        .then(|| Time::new(h as u8, m as u8, s as u8))
+}
+
+/// Parse a date: ISO `YYYY-MM-DD` (as typed), or a report's stored `Date(YYYY,MM,DD)`.
 fn parse_date(s: &str) -> Result<Date, String> {
+    if let Some(a) = crystal_literal(s, "Date") {
+        return match a.as_slice() {
+            [y, m, d] => civil_date(*y, *m, *d).ok_or_else(|| bad_date(s)),
+            _ => Err(bad_date(s)),
+        };
+    }
     let p: Vec<&str> = s.trim().split('-').collect();
     match p.as_slice() {
         [y, m, d] => Ok(Date::new(
@@ -273,8 +314,14 @@ fn parse_date(s: &str) -> Result<Date, String> {
     }
 }
 
-/// Parse an ISO `HH:MM[:SS]` time.
+/// Parse a time: ISO `HH:MM[:SS]` (as typed), or a report's stored `Time(HH,MM,SS)`.
 fn parse_time(s: &str) -> Result<Time, String> {
+    if let Some(a) = crystal_literal(s, "Time") {
+        return match a.as_slice() {
+            [h, m, sec] => civil_time(*h, *m, *sec).ok_or_else(|| bad_time(s)),
+            _ => Err(bad_time(s)),
+        };
+    }
     let p: Vec<&str> = s.trim().split(':').collect();
     let get = |i: usize| p.get(i).unwrap_or(&"0").parse().map_err(|_| bad_time(s));
     match p.len() {
@@ -289,6 +336,10 @@ fn bad_date(s: &str) -> String {
 
 fn bad_time(s: &str) -> String {
     format!("{s:?} is not a time (expected HH:MM:SS)")
+}
+
+fn bad_datetime(s: &str) -> String {
+    format!("{s:?} is not a datetime (expected YYYY-MM-DDTHH:MM:SS)")
 }
 
 /// The declared name closest to `given`, when one is close enough to be a plausible typo.
@@ -452,6 +503,142 @@ mod range_default_tests {
         assert_eq!(selects(12_500.0), Ok(Value::Bool(true)));
         assert_eq!(selects(10_000.0), Ok(Value::Bool(false)));
         assert_eq!(selects(9_999.0), Ok(Value::Bool(false)));
+    }
+}
+
+/// A field left empty in the app sends no value, so the report's stored value must apply — and the
+/// report stores values in its own literal syntax, not in the form a user types.
+#[cfg(test)]
+mod stored_value_tests {
+    use super::{build, coerce, stored_default, Vk};
+    use crate::applog::{Level, Log};
+    use rpt_formula::eval::{Date, Time, Value};
+    use rpt_reader::model::{FieldDef, FieldKindData, ParameterField, ParameterValue, Report};
+
+    fn discrete(v: &str) -> ParameterValue {
+        ParameterValue {
+            value: v.to_string(),
+            ..ParameterValue::default()
+        }
+    }
+
+    /// A parameter with a saved current value `current` (and no pick list).
+    fn with_current(kind: Vk, current: &str) -> ParameterField {
+        ParameterField {
+            value_kind: kind,
+            has_current_value: true,
+            current_values: vec![discrete(current)],
+            ..ParameterField::default()
+        }
+    }
+
+    fn report(params: &[(&str, ParameterField)]) -> Report {
+        let mut r = Report::default();
+        for (name, pf) in params {
+            r.data_definition.field_definitions.push(FieldDef {
+                name: (*name).to_string(),
+                kind: FieldKindData::Parameter(Box::new(pf.clone())),
+                ..FieldDef::default()
+            });
+        }
+        r
+    }
+
+    #[test]
+    fn a_stored_date_literal_is_used_for_an_empty_field() {
+        // Stored as `Date(2026,07,01)`; it used to fail ISO parsing and bind Null, emptying the report.
+        let pf = with_current(Vk::DateParameter, "Date(2026,07,01)");
+        assert_eq!(
+            stored_default(&pf),
+            Some(Value::Date(Date::new(2026, 7, 1)))
+        );
+    }
+
+    #[test]
+    fn stored_time_and_datetime_literals_are_read() {
+        assert_eq!(
+            stored_default(&with_current(Vk::TimeParameter, "Time(9,41,30)")),
+            Some(Value::Time(Time::new(9, 41, 30)))
+        );
+        assert_eq!(
+            stored_default(&with_current(
+                Vk::DateTimeParameter,
+                "DateTime(2026,07,01,09,41,30)"
+            )),
+            Some(Value::DateTime(Date::new(2026, 7, 1), Time::new(9, 41, 30)))
+        );
+    }
+
+    #[test]
+    fn typed_dates_still_parse_and_bad_literals_are_refused() {
+        assert_eq!(
+            coerce(Vk::DateParameter, "2026-07-01"),
+            Ok(Value::Date(Date::new(2026, 7, 1)))
+        );
+        assert_eq!(
+            coerce(Vk::DateParameter, "date( 2026, 7, 1 )"),
+            Ok(Value::Date(Date::new(2026, 7, 1)))
+        );
+        assert!(coerce(Vk::DateParameter, "Date(2026,13,01)").is_err());
+        assert!(coerce(Vk::DateParameter, "Date(2026,07)").is_err());
+        assert!(coerce(Vk::TimeParameter, "Time(24,00,00)").is_err());
+        assert!(coerce(Vk::DateTimeParameter, "DateTime(2026,07,01)").is_err());
+    }
+
+    #[test]
+    fn numbers_and_text_use_their_stored_values() {
+        assert_eq!(
+            stored_default(&with_current(Vk::NumberParameter, "999999")),
+            Some(Value::Number(999_999.0))
+        );
+        // Text is kept exactly as stored: a formula showing the parameter sees what Crystal shows.
+        // (Quotes that make a value a SQL literal are removed only where it is bound into a SQL
+        // command; see rpt-query's command binder.)
+        assert_eq!(
+            stored_default(&with_current(Vk::StringParameter, "General Journal")),
+            Some(Value::Str("General Journal".into()))
+        );
+        assert_eq!(
+            stored_default(&with_current(Vk::StringParameter, "'%'")),
+            Some(Value::Str("'%'".into()))
+        );
+    }
+
+    #[test]
+    fn the_default_pick_list_applies_when_nothing_was_saved() {
+        let pf = ParameterField {
+            value_kind: Vk::DateParameter,
+            default_values: vec![discrete("Date(2025,01,31)")],
+            ..ParameterField::default()
+        };
+        assert_eq!(
+            stored_default(&pf),
+            Some(Value::Date(Date::new(2025, 1, 31)))
+        );
+    }
+
+    #[test]
+    fn empty_fields_take_stored_values_and_typed_values_override_them() {
+        let r = report(&[
+            (
+                "pFromDate",
+                with_current(Vk::DateParameter, "Date(2026,07,01)"),
+            ),
+            (
+                "pToDate",
+                with_current(Vk::DateParameter, "Date(2027,06,30)"),
+            ),
+            ("pStatus", with_current(Vk::StringParameter, "'%'")),
+            ("pCoID", with_current(Vk::NumberParameter, "1")),
+        ]);
+        let log = Log::new(Level::Quiet);
+        // The user typed only the end date; every other field was left empty.
+        let typed = [("pToDate".to_string(), "2026-12-31".to_string())];
+        let (params, _) = build(&r, &typed, &log).expect("parameters resolve");
+        assert_eq!(params["pfromdate"], Value::Date(Date::new(2026, 7, 1)));
+        assert_eq!(params["ptodate"], Value::Date(Date::new(2026, 12, 31)));
+        assert_eq!(params["pstatus"], Value::Str("'%'".into()));
+        assert_eq!(params["pcoid"], Value::Number(1.0));
     }
 }
 

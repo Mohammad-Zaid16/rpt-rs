@@ -94,12 +94,15 @@ impl CommandBinder {
 
     /// The `$n` for parameter `name`, binding it on first use. `None` (and an error recorded) when
     /// the name has no value or its value cannot be bound to a single placeholder.
-    fn placeholder(&mut self, alias: &str, name: &str) -> Option<String> {
-        let key = normalize_param_name(name);
-        if let Some(i) = self.index_by_name.get(&key) {
-            return Some(format!("${i}"));
-        }
-        let value = match self.values.get(&key) {
+    ///
+    /// `bare` is true for a placeholder written outside any string literal. Crystal pastes a value
+    /// into the command text, so at a bare placeholder a string value that is itself one complete
+    /// SQL string literal — `'%'`, which a report stores precisely so the pasted text is valid SQL —
+    /// means that literal's contents, and the contents are what is bound. Inside `'{?Name}'` the
+    /// quotes are the command's own, so the value binds as stored.
+    fn placeholder(&mut self, alias: &str, name: &str, bare: bool) -> Option<String> {
+        let name_key = normalize_param_name(name);
+        let value = match self.values.get(&name_key) {
             None => {
                 self.errors.push(format!(
                     "command table {alias:?}: {{?{name}}} has no value (the report does not \
@@ -123,6 +126,14 @@ impl CommandBinder {
             }
             Some(v) => v.clone(),
         };
+        let (value, key) = match bare.then(|| sql_literal_contents(&value)).flatten() {
+            // Its own slot: the same parameter may also sit inside quotes, binding the stored text.
+            Some(contents) => (Value::Str(contents), format!("{name_key}\0bare")),
+            None => (value, name_key),
+        };
+        if let Some(i) = self.index_by_name.get(&key) {
+            return Some(format!("${i}"));
+        }
         self.binds.push(BoundParam {
             name: name.to_string(),
             value,
@@ -146,7 +157,7 @@ impl CommandBinder {
                 if b[i] == b'\'' {
                     let lit = &sql[i..end];
                     if let Some(name) = sole_placeholder_literal(lit) {
-                        if let Some(ph) = self.placeholder(alias, name) {
+                        if let Some(ph) = self.placeholder(alias, name, false) {
                             out.push_str(&sql[copied..i]);
                             out.push_str(&ph);
                             copied = end;
@@ -166,7 +177,7 @@ impl CommandBinder {
                 b'{' if b.get(i + 1) == Some(&b'?') => {
                     if let Some(close) = placeholder_end(b, i) {
                         let name = &sql[i + 2..close];
-                        if let Some(ph) = self.placeholder(alias, name) {
+                        if let Some(ph) = self.placeholder(alias, name, true) {
                             out.push_str(&sql[copied..i]);
                             out.push_str(&ph);
                             copied = close + 1;
@@ -207,6 +218,24 @@ fn placeholder_end(b: &[u8], start: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// The text inside a string value that is exactly one standard SQL string literal: `'%'` → `%`,
+/// `'O''Brien'` → `O'Brien`. Anything else — no quotes, text outside them, an unescaped quote
+/// inside, a non-string value — is `None` and binds unchanged.
+fn sql_literal_contents(value: &Value) -> Option<String> {
+    let Value::Str(s) = value else {
+        return None;
+    };
+    let inner = s.strip_prefix('\'')?.strip_suffix('\'')?;
+    // Every quote inside must be a doubled (escaped) one, or the text is more than one literal.
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\'' && chars.next() != Some('\'') {
+            return None;
+        }
+    }
+    Some(inner.replace("''", "'"))
 }
 
 /// `'{?Name}'` → `Some("Name")`; any other literal → `None`.
@@ -455,6 +484,71 @@ mod tests {
         assert_eq!(sql, "SELECT * FROM t WHERE n = $1 OR m = $1");
         assert!(!sql.contains("Brien"));
         assert_eq!(b.binds[0].value, Value::Str(evil.into()));
+    }
+
+    /// A report whose command pastes a parameter bare — `call f({?pStatus})` — stores the value as a
+    /// SQL literal (`'%'`) so Crystal's pasted text is valid SQL. Bound as a parameter, the value is
+    /// the literal's contents; binding the quotes too matched nothing and emptied the report.
+    #[test]
+    fn a_stored_sql_literal_at_a_bare_placeholder_binds_its_contents() {
+        let mut b = binder(&[
+            ("pStatus", Value::Str("'%'".into())),
+            ("pName", Value::Str("'O''Brien'".into())),
+            ("pEmpty", Value::Str("''".into())),
+        ]);
+        let sql = b.prepare("Command", "call f({?pStatus}, {?pName}, {?pEmpty})");
+        assert_eq!(sql, "SELECT * FROM f($1, $2, $3)");
+        assert_eq!(b.binds[0].value, Value::Str("%".into()));
+        assert_eq!(b.binds[1].value, Value::Str("O'Brien".into()));
+        assert_eq!(b.binds[2].value, Value::Str(String::new()));
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+    }
+
+    #[test]
+    fn values_that_are_not_one_sql_literal_bind_unchanged() {
+        let mut b = binder(&[
+            ("plain", Value::Str("%".into())),
+            ("two", Value::Str("'a' || 'b'".into())),
+            ("unescaped", Value::Str("'it's'".into())),
+            ("half", Value::Str("'open".into())),
+            ("num", Value::Number(1.0)),
+        ]);
+        b.prepare(
+            "Command",
+            "SELECT {?plain}, {?two}, {?unescaped}, {?half}, {?num}",
+        );
+        let bound: Vec<&Value> = b.binds.iter().map(|p| &p.value).collect();
+        assert_eq!(
+            bound,
+            [
+                &Value::Str("%".into()),
+                &Value::Str("'a' || 'b'".into()),
+                &Value::Str("'it's'".into()),
+                &Value::Str("'open".into()),
+                &Value::Number(1.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn inside_quotes_the_value_binds_as_stored_in_its_own_slot() {
+        // `'{?p}'`: the quotes are the command's own, so Crystal would produce `''%''` — the stored
+        // text is the value. The bare use of the same parameter gets a separate, unquoted bind.
+        let mut b = binder(&[("p", Value::Str("'%'".into()))]);
+        let sql = b.prepare(
+            "Command",
+            "SELECT * FROM t WHERE a = '{?p}' OR b LIKE {?p} OR c = '{?p}'",
+        );
+        assert_eq!(sql, "SELECT * FROM t WHERE a = $1 OR b LIKE $2 OR c = $1");
+        assert_eq!(b.binds[0].value, Value::Str("'%'".into()));
+        assert_eq!(b.binds[1].value, Value::Str("%".into()));
+    }
+
+    #[test]
+    fn a_single_element_multi_value_literal_is_unquoted_too() {
+        let mut b = binder(&[("p", Value::Array(vec![Value::Str("'%'".into())]))]);
+        b.prepare("Command", "call f({?p})");
+        assert_eq!(b.binds[0].value, Value::Str("%".into()));
     }
 
     #[test]
