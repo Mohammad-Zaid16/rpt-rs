@@ -16,7 +16,17 @@ rpt-model = { workspace = true, features = ["serde"] }
 rpt-data = { workspace = true }
 rpt-query = { workspace = true }
 postgres = { workspace = true }
+bytes = { workspace = true }
 thiserror = { workspace = true }
+# TLS (`sslmode` in the connection URL): see `tls.rs`.
+rustls = { workspace = true }
+tokio-postgres-rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
+
+
+[dev-dependencies]
+# The TLS tests run a fake PostgreSQL server; rcgen mints its certificates at test time.
+rcgen = { workspace = true }
 
 [lints]
 workspace = true

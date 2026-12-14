@@ -21,16 +21,26 @@
 //! into `WHERE`. A link's outer-ness and its comparison operator are stored separately, so any
 //! combination renders (a left outer `>=` join is expressible); a full outer join has no
 //! sea-query/keyword counterpart here and degrades to an inner join.
+//!
+//! Command-table parameters (PostgreSQL only): `{?Name}` placeholders in a SQL Command are turned
+//! into positional `$n` parameters whose values travel in [`SqlQuery::binds`] — never interpolated
+//! into the SQL text — and a command that is a single `CALL f(…)` is adapted to
+//! `SELECT * FROM f(…)`. See the [`command`] module for the exact, documented rules. Other dialects
+//! keep the command text verbatim.
 
+pub mod command;
 mod selection;
 mod used_fields;
+
+pub use command::BoundParam;
 
 pub use selection::{push_down_selection_with_params, PushDown};
 pub use used_fields::{prune_database, used_database_fields};
 
 /// Re-exported so callers can name the parameter-value type used by [`build_query_full`] /
-/// [`push_down_selection_with_params`] without depending on `rpt-formula` directly.
-pub use rpt_formula::eval::Value;
+/// [`push_down_selection_with_params`] (and the calendar types a [`Value`] carries, needed to encode a
+/// bound [`BoundParam`]) without depending on `rpt-formula` directly.
+pub use rpt_formula::eval::{Date, Time, Value};
 
 use rpt_model::{Database, FieldValueType, Report, Table, TableJoinKind, TableLinkOperator};
 use sea_query::{
@@ -99,6 +109,17 @@ pub struct SqlQuery {
     /// which is the answer to "why is this slow / why did it read a million rows". Carried here so a
     /// caller can report it without the user knowing to re-run under `-v`.
     pub not_pushed: Vec<String>,
+    /// Positional parameter values for the SQL: `$i` is `binds[i - 1]`. Non-empty only when a
+    /// PostgreSQL command table referenced `{?Name}` parameters; a driver must bind these (never
+    /// splice them into the text). Empty for every other query, which is self-contained.
+    pub binds: Vec<BoundParam>,
+    /// Command-table parameters that could **not** be bound safely and were left verbatim in the SQL
+    /// (no value, multi-value/range value, embedded in a literal with other text, …). A driver must
+    /// refuse to execute a query with any entry here. Always empty outside the Postgres dialect.
+    pub command_param_errors: Vec<String>,
+    /// Human-readable notes on dialect adaptations applied to command tables (e.g. the documented
+    /// `CALL f(…)` → `SELECT * FROM f(…)` rule), so a caller can log them.
+    pub adaptations: Vec<String>,
 }
 
 impl SqlQuery {
@@ -243,8 +264,9 @@ pub fn build_query_in(database: &Database, dialect: Dialect) -> Result<SqlQuery,
 /// - `sql_exprs` — `(field_name, sql_text)` pairs from `IDataDefinition.SQLExpressionFields`; each is
 ///   appended to the `SELECT` as `(<sql_text>) AS "<field_name>"` (cast to text) and keyed by its
 ///   bare name so `{%name}` resolves against it.
-/// - `params` — parameter current-values (`{?Name}` → literal); only consulted by the Postgres
-///   `WHERE` push-down, so a selection formula comparing a field to a parameter binds the literal.
+/// - `params` — parameter current-values. Consulted by the Postgres `WHERE` push-down (a selection
+///   formula comparing a field to a parameter binds the literal) and, on the Postgres dialect, to
+///   bind a command table's `{?Name}` placeholders as positional parameters ([`SqlQuery::binds`]).
 ///
 /// # Errors
 ///
@@ -319,8 +341,30 @@ pub fn build_query_full(
         .iter()
         .any(|ti| is_command_table(&database.tables[*ti]));
 
+    // Each command table's SQL as it will be emitted, indexed like `database.tables`. On Postgres the
+    // command's `{?Name}` placeholders become bound `$n` parameters (numbered in placement order, so
+    // the numbering is deterministic) and a lone `CALL f(…)` becomes `SELECT * FROM f(…)`; every
+    // other dialect keeps the author's text verbatim, exactly as before.
+    let mut binder = command::CommandBinder::new(params);
     let sql = if has_command {
-        build_sql_raw(database, &order, &columns, dialect, where_sql.as_deref())
+        let mut commands: Vec<Option<String>> = vec![None; database.tables.len()];
+        for &ti in &order.placed {
+            let t = &database.tables[ti];
+            if let Some(cmd) = t.command_text.as_deref().filter(|c| !c.trim().is_empty()) {
+                commands[ti] = Some(match dialect {
+                    Dialect::Postgres => binder.prepare(&t.alias, cmd),
+                    Dialect::Sqlite | Dialect::Mysql => cmd.to_string(),
+                });
+            }
+        }
+        build_sql_raw(
+            database,
+            &order,
+            &columns,
+            dialect,
+            where_sql.as_deref(),
+            &commands,
+        )
     } else {
         build_sql_seaquery(database, &order, &columns, dialect, where_sql.as_deref())
     };
@@ -329,6 +373,9 @@ pub fn build_query_full(
         sql,
         columns,
         not_pushed,
+        binds: binder.binds,
+        command_param_errors: binder.errors,
+        adaptations: binder.adaptations,
     })
 }
 
@@ -500,17 +547,20 @@ fn join_spec(link: &rpt_model::TableLink, reversed: bool) -> (JoinType, Conditio
 }
 
 /// Build the `SELECT` for a report that contains at least one command table, by hand (sea-query
-/// cannot wrap the author's raw SQL as a structured source). The command SQL is emitted verbatim as
-/// `(<command_text>) AS "alias"` by [`from_source`]; identifiers in the joins/casts are quoted per
-/// `dialect` (backticks for MySQL, ANSI double quotes otherwise).
+/// cannot wrap the author's raw SQL as a structured source). Each command table's prepared SQL
+/// (`commands[i]`, indexed like `database.tables`) is emitted as `(<sql>) AS "alias"` by
+/// [`from_source`]; identifiers in the joins/casts are quoted per `dialect` (backticks for MySQL,
+/// ANSI double quotes otherwise).
 fn build_sql_raw(
     database: &Database,
     order: &JoinOrder,
     columns: &[QueryColumn],
     dialect: Dialect,
     where_sql: Option<&str>,
+    commands: &[Option<String>],
 ) -> String {
     let tables = &database.tables;
+    let source = |ti: usize| from_source(&tables[ti], commands[ti].as_deref(), dialect);
     let select = if columns.is_empty() {
         "*".to_string()
     } else {
@@ -532,23 +582,17 @@ fn build_sql_raw(
             .join(", ")
     };
 
-    let mut sql = format!(
-        "SELECT {select} FROM {}",
-        from_source(&tables[order.placed[0]], dialect)
-    );
+    let mut sql = format!("SELECT {select} FROM {}", source(order.placed[0]));
     for step in &order.steps {
         sql.push(' ');
         match step.link {
             Some(li) => sql.push_str(&join_clause(
-                &tables[step.table],
+                &source(step.table),
                 &database.links[li],
                 step.reversed,
                 dialect,
             )),
-            None => sql.push_str(&format!(
-                "CROSS JOIN {}",
-                from_source(&tables[step.table], dialect)
-            )),
+            None => sql.push_str(&format!("CROSS JOIN {}", source(step.table))),
         }
     }
 
@@ -692,12 +736,12 @@ fn link_priority(reversed: bool, target_aliases: &HashSet<&str>, new_alias: &str
     }
 }
 
-/// The `[LEFT|RIGHT] JOIN <source> ON …` clause attaching `new_table` to already-placed tables via
-/// `link`. `reversed` = the link's *source* is the new table (we reached it from the target side),
+/// The `[LEFT|RIGHT] JOIN <source> ON …` clause attaching a new table (its rendered
+/// [`from_source`] SQL) to already-placed tables via `link`. `reversed` = the link's *source* is the new table (we reached it from the target side),
 /// which flips `LEFT`↔`RIGHT` so the intended table stays the preserved side of an outer join. Shares
 /// [`resolve_join_kind`] / [`resolve_link_op`] with the structured [`join_spec`] path.
 fn join_clause(
-    new_table: &Table,
+    source: &str,
     link: &rpt_model::TableLink,
     reversed: bool,
     dialect: Dialect,
@@ -734,17 +778,16 @@ fn join_clause(
     } else {
         conds.join(" AND ")
     };
-    format!("{kind} {} ON {on}", from_source(new_table, dialect))
+    format!("{kind} {source} ON {on}")
 }
 
 /// The `FROM`/`JOIN` source for a table: `"name" AS "alias"`, or `(<command sql>) AS "alias"` for a
-/// command table. Identifiers are quoted for `dialect`.
-fn from_source(table: &Table, dialect: Dialect) -> String {
-    match &table.command_text {
-        Some(cmd) if !cmd.trim().is_empty() => {
-            format!("({cmd}) AS {}", dialect.quote_ident(&table.alias))
-        }
-        _ => format!(
+/// command table, where `command` is that table's prepared command SQL. Identifiers are quoted for
+/// `dialect`.
+fn from_source(table: &Table, command: Option<&str>, dialect: Dialect) -> String {
+    match command {
+        Some(cmd) => format!("({cmd}) AS {}", dialect.quote_ident(&table.alias)),
+        None => format!(
             "{} AS {}",
             dialect.quote_ident(&table.name),
             dialect.quote_ident(&table.alias)
@@ -763,6 +806,9 @@ mod tests {
             not_pushed: Vec::new(),
             sql: "SELECT 1".into(),
             columns: vec![],
+            binds: vec![],
+            command_param_errors: vec![],
+            adaptations: vec![],
         };
         let out = q.with_comment(r#"rpt-rs report="x.rpt" scope=main"#);
         assert_eq!(
@@ -777,6 +823,9 @@ mod tests {
             not_pushed: Vec::new(),
             sql: "SELECT 1".into(),
             columns: vec![],
+            binds: vec![],
+            command_param_errors: vec![],
+            adaptations: vec![],
         };
         // A stray `*/` cannot terminate the comment early, and newlines are flattened.
         let out = q.with_comment("evil */ DROP\nTABLE /* x");
@@ -792,6 +841,9 @@ mod tests {
             not_pushed: Vec::new(),
             sql: "SELECT 1".into(),
             columns: vec![],
+            binds: vec![],
+            command_param_errors: vec![],
+            adaptations: vec![],
         };
         assert_eq!(q.with_comment("   ").sql, "SELECT 1");
     }
@@ -1243,13 +1295,182 @@ mod tests {
             &["k"],
             &["k"],
         );
+        let b = table("b", &[("k", FieldValueType::Int32s)]);
         let sql = join_clause(
-            &table("b", &[("k", FieldValueType::Int32s)]),
+            &from_source(&b, None, Dialect::Postgres),
             &l,
             false,
             Dialect::Postgres,
         );
         assert!(sql.starts_with("LEFT JOIN"), "{sql}");
         assert!(sql.contains(r#""a"."k" >= "b"."k""#), "{sql}");
+    }
+
+    // --- Command-table parameter binding (PostgreSQL) -------------------------------------------
+
+    /// The shape of `rpt_acc_journal.rpt`: one command table that is a MySQL-style `call` of a
+    /// routine taking eight report parameters.
+    fn journal_db() -> Database {
+        let mut t = table(
+            "Command",
+            &[
+                ("VoucherNo", FieldValueType::Number),
+                ("Narration", FieldValueType::String),
+            ],
+        );
+        t.command_text = Some(
+            "call sp_rpt_acc_journal({?pCoID}, {?pFromDate}, {?pToDate}, {?pFromNo}, {?pToNo}, \
+             {?pJobL4Code}, {?pVoucherType}, {?pStatus})"
+                .into(),
+        );
+        Database {
+            tables: vec![t],
+            ..Default::default()
+        }
+    }
+
+    fn journal_params() -> Vec<(String, Value)> {
+        use rpt_formula::eval::Date;
+        vec![
+            // Names arrive normalized (lower-case) from the CLI; matching is case-insensitive.
+            ("rptname".into(), Value::Str("General Journal".into())),
+            ("pcoid".into(), Value::Number(1.0)),
+            ("pfromdate".into(), Value::Date(Date::new(2026, 7, 1))),
+            ("ptodate".into(), Value::Date(Date::new(2027, 6, 30))),
+            ("pfromno".into(), Value::Number(1.0)),
+            ("ptono".into(), Value::Number(999_999.0)),
+            ("pjobl4code".into(), Value::Str("%".into())),
+            ("pvouchertype".into(), Value::Str("O'Neil \"JV\"".into())),
+            ("pstatus".into(), Value::Null),
+        ]
+    }
+
+    #[test]
+    fn postgres_command_params_are_bound_not_interpolated() {
+        let q = build_query_full(
+            &journal_db(),
+            &[],
+            None,
+            &journal_params(),
+            Dialect::Postgres,
+        )
+        .unwrap();
+        assert!(
+            q.sql.contains(
+                r#"FROM (SELECT * FROM sp_rpt_acc_journal($1, $2, $3, $4, $5, $6, $7, $8)) AS "Command""#
+            ),
+            "{}",
+            q.sql
+        );
+        assert!(!q.sql.contains("{?"), "no placeholder left: {}", q.sql);
+        assert!(
+            !q.sql.contains("O'Neil"),
+            "value must not be spliced: {}",
+            q.sql
+        );
+        assert!(
+            q.command_param_errors.is_empty(),
+            "{:?}",
+            q.command_param_errors
+        );
+        assert_eq!(q.adaptations.len(), 1, "the CALL rule is reported");
+        let names: Vec<&str> = q.binds.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "pCoID",
+                "pFromDate",
+                "pToDate",
+                "pFromNo",
+                "pToNo",
+                "pJobL4Code",
+                "pVoucherType",
+                "pStatus"
+            ]
+        );
+        // Typed values travel unchanged: numbers, dates, quoted strings, and NULL for a parameter
+        // with no value/default.
+        assert_eq!(q.binds[0].value, Value::Number(1.0));
+        assert_eq!(
+            q.binds[1].value,
+            Value::Date(rpt_formula::eval::Date::new(2026, 7, 1))
+        );
+        assert_eq!(q.binds[6].value, Value::Str("O'Neil \"JV\"".into()));
+        assert_eq!(q.binds[7].value, Value::Null);
+    }
+
+    #[test]
+    fn postgres_command_missing_param_is_reported_not_sent() {
+        let mut params = journal_params();
+        params.retain(|(k, _)| k != "ptono");
+        let q = build_query_full(&journal_db(), &[], None, &params, Dialect::Postgres).unwrap();
+        assert_eq!(
+            q.command_param_errors.len(),
+            1,
+            "{:?}",
+            q.command_param_errors
+        );
+        assert!(q.command_param_errors[0].contains("pToNo"));
+        // Left verbatim (so the driver refuses it) rather than bound to a guess.
+        assert!(q.sql.contains("{?pToNo}"), "{}", q.sql);
+    }
+
+    #[test]
+    fn non_postgres_command_text_is_unchanged() {
+        for d in [Dialect::Sqlite, Dialect::Mysql] {
+            let q = build_query_full(&journal_db(), &[], None, &journal_params(), d).unwrap();
+            assert!(
+                q.sql
+                    .contains("(call sp_rpt_acc_journal({?pCoID}, {?pFromDate},"),
+                "{d:?}: {}",
+                q.sql
+            );
+            assert!(q.binds.is_empty() && q.command_param_errors.is_empty());
+            assert!(q.adaptations.is_empty());
+        }
+    }
+
+    #[test]
+    fn postgres_select_command_keeps_its_text_apart_from_placeholders() {
+        // A command that is already a SELECT is not rewritten; only its placeholders change.
+        let mut db = Database::default();
+        let mut t = table("cmd", &[("v", FieldValueType::Int32s)]);
+        t.command_text = Some("SELECT v FROM f({?p}) WHERE v > {?p}".into());
+        db.tables = vec![t];
+        let q = build_query_full(
+            &db,
+            &[],
+            None,
+            &[("p".into(), Value::Number(3.0))],
+            Dialect::Postgres,
+        )
+        .unwrap();
+        assert!(
+            q.sql
+                .contains(r#"FROM (SELECT v FROM f($1) WHERE v > $1) AS "cmd""#),
+            "{}",
+            q.sql
+        );
+        assert_eq!(q.binds.len(), 1);
+        assert!(q.adaptations.is_empty());
+    }
+
+    #[test]
+    fn plain_table_reports_are_unaffected_by_parameters() {
+        let params = journal_params();
+        for d in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let without = build_query_full(&one_table_db(), &[], None, &[], d).unwrap();
+            let with = build_query_full(&one_table_db(), &[], None, &params, d).unwrap();
+            assert_eq!(with.sql, without.sql, "{d:?}");
+            assert!(with.binds.is_empty());
+            assert!(with.command_param_errors.is_empty());
+            assert!(with.adaptations.is_empty());
+        }
+        // And the Postgres snapshot itself is byte-identical to before.
+        let q = build_query_full(&one_table_db(), &[], None, &params, Dialect::Postgres).unwrap();
+        assert_eq!(
+            q.sql,
+            r#"SELECT "countries"."id"::text, "countries"."name"::text FROM "countries" AS "countries""#
+        );
     }
 }

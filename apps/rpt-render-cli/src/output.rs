@@ -26,6 +26,47 @@ pub(crate) fn write_output(
     write_bytes(dest, &pdf, opts.conformance, log)
 }
 
+/// Write the paginated document as an Excel workbook to `path`. `locale` is the one the document was
+/// rendered with — it is how printed numbers and dates are read back into typed cells.
+pub(crate) fn write_xlsx(
+    path: &str,
+    doc: &rpt_pages::PagedDocument,
+    report: &rpt_reader::model::Report,
+    locale: rpt_render::Locale,
+    log: &Log,
+) -> Result<(), RenderError> {
+    let title = report.summary_info.title.trim();
+    let opts = rpt_render_xlsx::XlsxOptions {
+        locale,
+        sheet_name: (!title.is_empty()).then(|| title.to_string()),
+    };
+    let (bytes, s) = rpt_render_xlsx::render_xlsx(doc, report, &opts)?;
+    std::fs::write(path, &bytes)
+        .map_err(|e| RenderError::Io(format!("cannot write {path:?}"), e))?;
+    log.info(
+        Comp::Render,
+        format!(
+            "wrote {path} (Excel, {} bytes): {} row(s) × {} column(s) — {} number, {} date, {} text cell(s)",
+            bytes.len(),
+            s.rows,
+            s.columns,
+            s.numbers,
+            s.dates,
+            s.texts
+        ),
+    );
+    if s.skipped_graphics > 0 {
+        log.warn(
+            Comp::Render,
+            format!(
+                "Excel: {} picture/chart element(s) have no cell form and are only in the PDF",
+                s.skipped_graphics
+            ),
+        );
+    }
+    Ok(())
+}
+
 /// The backend's failure as the CLI's error.
 ///
 /// A conformance failure gets its own variant rather than a flattened string: it carries one message

@@ -14,6 +14,14 @@
 //! [`rpt_data::cell_to_value`] against the report's declared
 //! [`FieldValueType`](rpt_model::FieldValueType); a binary (blob/bytea) column is fetched raw as
 //! bytes so its data survives intact. So there is no per-Postgres-type extraction code.
+//!
+//! A SQL Command table's `{?Name}` parameters arrive as [`SqlQuery::binds`]: the statement is
+//! prepared, and each value is bound as a typed parameter of the type PostgreSQL infers for its
+//! `$n` (see the `bind` module) — never spliced into the SQL text. A query whose command
+//! parameters could not be bound ([`SqlQuery::command_param_errors`]) is refused before it is sent.
+
+mod bind;
+pub mod tls;
 
 use postgres::fallible_iterator::FallibleIterator;
 use postgres::types::ToSql;
@@ -62,8 +70,7 @@ impl PostgresSource {
         if let Some(c) = comment {
             query = query.with_comment(c);
         }
-        let mut client =
-            postgres::Client::connect(conn_str, postgres::NoTls).map_err(DbError::connect)?;
+        let mut client = tls::connect_client(conn_str)?;
         Self::run_query_typed(&mut client, &query, database)
     }
 
@@ -90,8 +97,7 @@ impl PostgresSource {
     ) -> Result<PostgresSource, DbError> {
         let query = build_query_full(database, sql_exprs, selection, params, Dialect::Postgres)
             .map_err(|e| DbError::no_query(e.to_string()))?;
-        let mut client =
-            postgres::Client::connect(conn_str, postgres::NoTls).map_err(DbError::connect)?;
+        let mut client = tls::connect_client(conn_str)?;
         Self::run_query_typed(&mut client, &query, database)
     }
 
@@ -115,8 +121,7 @@ impl PostgresSource {
     ) -> Result<PostgresSource, DbError> {
         let query = build_query_for_report(report, sql_exprs, selection, params, Dialect::Postgres)
             .map_err(|e| DbError::no_query(e.to_string()))?;
-        let mut client =
-            postgres::Client::connect(conn_str, postgres::NoTls).map_err(DbError::connect)?;
+        let mut client = tls::connect_client(conn_str)?;
         Self::run_query_typed(&mut client, &query, &report.database)
     }
 
@@ -173,14 +178,40 @@ impl PostgresSource {
         // as text. Snapshot the per-column choice before `columns` is moved into `from_cells`.
         let binary: Vec<bool> = columns.iter().map(|c| c.value_type.is_binary()).collect();
         let is_bool = |i: usize| bool_mask.get(i).copied().unwrap_or(false);
+        // A command-table placeholder that could not be bound is still `{?Name}` in the SQL; sending
+        // it would only produce a syntax error, so refuse with the builder's own explanation.
+        if !query.command_param_errors.is_empty() {
+            return Err(DbError::no_query(format!(
+                "SQL Command parameters could not be bound: {}",
+                query.command_param_errors.join("; ")
+            )));
+        }
         // Stream the result set with a server-side portal (`query_raw`) instead of buffering the whole
         // result into a `Vec<Row>` up front (`query`). A large joined result set (tens of millions of
         // rows) then costs O(1) driver memory — each row is re-typed into the `RowData` and dropped as
         // it arrives, rather than the entire raw result and the typed copy being resident at once.
-        let no_params: Vec<&(dyn ToSql + Sync)> = Vec::new();
-        let mut pg_iter = client
-            .query_raw(&query.sql, no_params)
-            .map_err(DbError::query)?;
+        let mut pg_iter = if query.binds.is_empty() {
+            // No command parameters: the SQL is self-contained, executed exactly as before.
+            let no_params: Vec<&(dyn ToSql + Sync)> = Vec::new();
+            client
+                .query_raw(&query.sql, no_params)
+                .map_err(DbError::query)?
+        } else {
+            // Prepare first so the server infers each `$n`'s type (e.g. from the called function's
+            // signature); `bind::PgParam` then encodes each value as exactly that type.
+            let stmt = client.prepare(&query.sql).map_err(DbError::query)?;
+            if stmt.params().len() != query.binds.len() {
+                return Err(DbError::no_query(format!(
+                    "the prepared statement expects {} parameter(s) but {} were bound",
+                    stmt.params().len(),
+                    query.binds.len()
+                )));
+            }
+            let params: Vec<bind::PgParam<'_>> = query.binds.iter().map(bind::PgParam).collect();
+            client
+                .query_raw(&stmt, params.iter().map(|p| p as &(dyn ToSql + Sync)))
+                .map_err(DbError::query)?
+        };
         // `RowData::from_cells` keys and re-types every cell — this closure supplies only the driver's
         // cell accessor. `try_get` surfaces a type-conversion failure or out-of-range index as
         // `DbError::Query` instead of panicking the process (which `Row::get` would).
@@ -288,8 +319,7 @@ impl RowSource for PostgresSource {
 ///
 /// [`DbError::Query`] if a statement in `sql` fails.
 pub fn seed(conn_str: &str, sql: &str) -> Result<(), DbError> {
-    let mut client =
-        postgres::Client::connect(conn_str, postgres::NoTls).map_err(DbError::connect)?;
+    let mut client = tls::connect_client(conn_str)?;
     client.batch_execute(sql).map_err(DbError::query)?;
     Ok(())
 }
@@ -318,8 +348,7 @@ impl PostgresConn {
     /// [`DbError::Connect`] if the database cannot be opened or reached.
     pub fn connect(conn_str: &str) -> Result<PostgresConn, DbError> {
         Ok(PostgresConn {
-            client: postgres::Client::connect(conn_str, postgres::NoTls)
-                .map_err(DbError::connect)?,
+            client: tls::connect_client(conn_str)?,
         })
     }
 
@@ -465,5 +494,129 @@ mod tests {
             q.columns.iter().map(|c| c.key()).collect::<Vec<_>>(),
             vec!["orders.id", "orders.cust", "customers.id", "customers.name"]
         );
+    }
+
+    /// Live PostgreSQL: a set-returning function used as a SQL Command table, with the CALL rule,
+    /// typed binds (integer/date/numeric/bigint/varchar/text), a quote-laden string, and a NULL
+    /// parameter — plus a plain table on the same connection to show it is unaffected.
+    ///
+    /// Skipped unless `RPT_DB_URL` (or `DATABASE_URL`) is set. Creates nothing persistent: the
+    /// function lives in `pg_temp` and the table is `TEMP`, both dropped when the session ends.
+    #[test]
+    fn live_set_returning_function_command_table() {
+        use rpt_data::RowSource;
+        use rpt_query::{build_query_full, Date, Dialect, Value};
+
+        let Some(url) = std::env::var("RPT_DB_URL")
+            .or_else(|_| std::env::var("DATABASE_URL"))
+            .ok()
+            .filter(|u| !u.trim().is_empty())
+        else {
+            eprintln!("SKIP live_set_returning_function_command_table: RPT_DB_URL not set");
+            return;
+        };
+        let mut client = postgres::Client::connect(&url, postgres::NoTls).expect("connect");
+        client
+            .batch_execute(
+                r#"CREATE FUNCTION pg_temp.rpt_srf_journal(
+                       p_co integer, p_from date, p_to date, p_from_no numeric, p_to_no bigint,
+                       p_job varchar, p_status text)
+                   RETURNS TABLE("VoucherNo" bigint, "VoucherDate" date, "Narration" text,
+                                 "Status" text, "Amount" numeric)
+                   LANGUAGE sql AS $f$
+                     SELECT n, p_from + (n::int - 1), p_job || '#' || p_co,
+                            coalesce(p_status, '<null>'), n * 1.5
+                     FROM generate_series(p_from_no::bigint, p_to_no) AS n
+                     WHERE p_from <= p_to
+                   $f$;
+                   CREATE TEMP TABLE rpt_plain (id integer, name text);
+                   INSERT INTO rpt_plain VALUES (1, 'a'), (2, 'b');"#,
+            )
+            .expect("create session-scoped fixtures");
+
+        let mut cmd = table(
+            "Command",
+            &[
+                ("VoucherNo", FieldValueType::Number),
+                ("VoucherDate", FieldValueType::Date),
+                ("Narration", FieldValueType::String),
+                ("Status", FieldValueType::String),
+                ("Amount", FieldValueType::Number),
+            ],
+        );
+        cmd.command_text = Some(
+            "call pg_temp.rpt_srf_journal({?pCoID}, {?pFromDate}, {?pToDate}, {?pFromNo}, \
+             {?pToNo}, '{?pJob}', {?pStatus})"
+                .into(),
+        );
+        let db = Database {
+            tables: vec![cmd],
+            ..Default::default()
+        };
+        let evil = "O'Brien \"x\"; DROP TABLE rpt_plain; --";
+        let params: Vec<(String, Value)> = vec![
+            ("pcoid".into(), Value::Number(7.0)),
+            ("pfromdate".into(), Value::Date(Date::new(2026, 7, 1))),
+            ("ptodate".into(), Value::Date(Date::new(2027, 6, 30))),
+            ("pfromno".into(), Value::Number(1.0)),
+            ("ptono".into(), Value::Number(3.0)),
+            ("pjob".into(), Value::Str(evil.into())),
+            ("pstatus".into(), Value::Null),
+        ];
+        let q = build_query_full(&db, &[], None, &params, Dialect::Postgres).unwrap();
+        assert!(
+            q.sql.contains("SELECT * FROM pg_temp.rpt_srf_journal($1,"),
+            "{}",
+            q.sql
+        );
+        let src = super::PostgresSource::run_query_typed(&mut client, &q, &db).expect("fetch");
+        let rows = src.rows();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows[0].get("Command.Narration"),
+            Some(&Value::Str(format!("{evil}#7")))
+        );
+        assert_eq!(
+            rows[0].get("Command.Status"),
+            Some(&Value::Str("<null>".into()))
+        );
+        assert_eq!(
+            rows[2].get("Command.VoucherDate"),
+            Some(&Value::Date(Date::new(2026, 7, 3)))
+        );
+        assert_eq!(rows[1].get("Command.Amount"), Some(&Value::Number(3.0)));
+
+        // The quote-laden value was data, not SQL: the temp table is still there, and a plain-table
+        // query (no command, same parameters) runs unchanged with no binds.
+        let plain = Database {
+            tables: vec![table(
+                "rpt_plain",
+                &[
+                    ("id", FieldValueType::Int32s),
+                    ("name", FieldValueType::String),
+                ],
+            )],
+            ..Default::default()
+        };
+        let q = build_query_full(&plain, &[], None, &params, Dialect::Postgres).unwrap();
+        assert!(q.binds.is_empty());
+        let src = super::PostgresSource::run_query_typed(&mut client, &q, &plain).expect("plain");
+        assert_eq!(src.rows().len(), 2);
+    }
+
+    #[test]
+    fn unbindable_command_param_is_reported_by_the_builder() {
+        // The builder reports the unbound placeholder, and `run_query_masked` refuses any query with
+        // a non-empty `command_param_errors` before sending it to the server.
+        use rpt_query::{build_query_full, Dialect};
+        let mut cmd = table("Command", &[("v", FieldValueType::Int32s)]);
+        cmd.command_text = Some("call f({?missing})".into());
+        let db = Database {
+            tables: vec![cmd],
+            ..Default::default()
+        };
+        let q = build_query_full(&db, &[], None, &[], Dialect::Postgres).unwrap();
+        assert_eq!(q.command_param_errors.len(), 1);
+        assert!(q.binds.is_empty());
     }
 }

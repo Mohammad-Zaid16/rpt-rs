@@ -734,8 +734,17 @@ fn families_the_bundled_set_lacks() -> Vec<String> {
         .collect();
     families.sort();
     families.dedup();
+    // A family the bundled set itself ships (Liberation, DejaVu) is not one it lacks: the host's copy
+    // can be a different version, so its bytes differ, yet it embeds under the same face name.
+    let bundled_families: Vec<String> = bundled
+        .inventory()
+        .faces
+        .into_iter()
+        .map(|f| f.family)
+        .collect();
     families
         .into_iter()
+        .filter(|family| !bundled_families.contains(family))
         .filter(|family| match face_hash(&system, family) {
             Some(host) => Some(host) != face_hash(&bundled, family),
             None => false,

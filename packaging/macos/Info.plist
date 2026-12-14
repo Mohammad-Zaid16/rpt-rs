@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template for "rpt-rs Report Exporter.app". build-app.sh fills in @VERSION@ and @BUNDLE_ID@. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>rpt-rs Report Exporter</string>
+	<key>CFBundleDisplayName</key>
+	<string>rpt-rs Report Exporter</string>
+	<key>CFBundleIdentifier</key>
+	<string>@BUNDLE_ID@</string>
+	<key>CFBundleExecutable</key>
+	<string>rpt-gui</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>LSArchitecturePriority</key>
+	<array>
+		<string>arm64</string>
+	</array>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.business</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<!-- macOS 15+ asks before an app reaches a host on the local network (a database server on the
+	     LAN). Without this text the request is denied silently and the connection just fails. -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Connects to the PostgreSQL server you enter to fetch report data.</string>
+</dict>
+</plist>

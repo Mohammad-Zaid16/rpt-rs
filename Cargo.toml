@@ -16,7 +16,9 @@ members = [
     "crates/rpt-text",
     "crates/rpt-render",
     "apps/rpt-render-cli",
+    "apps/rpt-gui",
     "crates/rpt-render-pdf",
+    "crates/rpt-render-xlsx",
     "crates/rpt-db-postgres",
     "crates/rpt-db-sqlite",
     "crates/rpt-render-util",
@@ -91,6 +93,7 @@ rpt-layout = { path = "crates/rpt-layout" }
 rpt-text = { path = "crates/rpt-text", default-features = false }
 rpt-render = { path = "crates/rpt-render" }
 rpt-render-pdf = { path = "crates/rpt-render-pdf" }
+rpt-render-xlsx = { path = "crates/rpt-render-xlsx" }
 rpt-render-util = { path = "crates/rpt-render-util" }
 rpt-test-support = { path = "crates/rpt-test-support" }
 cfb = "0.14"
@@ -111,9 +114,30 @@ cosmic-text = "0.19"
 krilla = { version = "0.8.2", default-features = false }
 harfrust = "0.5"
 postgres = "0.19"
-rusqlite = "0.32"
+# Only to name `BytesMut` in a hand-written `ToSql` impl (rpt-db-postgres); already in the tree via
+# `postgres`, so this adds no new crate.
+bytes = "1"
+# PostgreSQL TLS (rpt-db-postgres). rustls on the `ring` provider: pure Rust + a small C/asm core that
+# builds everywhere the workspace does (MSVC, macOS, musl cross) without CMake/NASM, unlike aws-lc-rs.
+# rustls-native-certs trusts the OS certificate store (macOS Keychain, Windows store, /etc/ssl), so a
+# company CA installed on the machine is honoured. (webpki-roots was avoided: CDLA-Permissive-2.0 is
+# not in about.toml's accepted licences.)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
+rustls-native-certs = "0.8"
+# Test-only: mints a throwaway CA + server certificate for the TLS handshake tests.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+rusqlite = "0.41"
 sea-query = { version = "0.32", default-features = false }
 similar = "3"
+# Excel output (rpt-render-xlsx). Pure Rust, no default features; its only zip dependency is shared
+# with the test that opens the workbook.
+rust_xlsxwriter = { version = "0.105", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+# Desktop GUI (apps/rpt-gui, macOS + Windows only). eframe on the glow (OpenGL) backend rather than the
+# default wgpu one: a much smaller binary for a form-sized window. rfd gives the native open/save panels.
+eframe = { version = "0.35", default-features = false, features = ["default_fonts", "glow"] }
+rfd = { version = "0.18", default-features = false }
 
 [profile.release]
 lto = "thin"
