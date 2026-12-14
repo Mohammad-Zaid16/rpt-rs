@@ -76,7 +76,10 @@ def build_parser() -> argparse.ArgumentParser:
         "-o",
         "--output",
         type=Path,
-        help="output PDF path (default: the report's path with a .pdf extension)",
+        help=(
+            "output path: a .xlsx path writes an Excel workbook, any other path a PDF "
+            "(default: the report's path with a .pdf extension)"
+        ),
     )
     parser.add_argument(
         "-p",
@@ -152,13 +155,37 @@ def format_command(cmd: list) -> str:
 
 
 def build_command(renderer: Path, report: Path, output: Path, params: list, verbose: bool) -> list:
-    """The renderer's argument list. It never contains the connection URL."""
-    cmd = [str(renderer), str(report), "--db", "-o", str(output)]
+    """The renderer's argument list. It never contains the connection URL.
+
+    rpt-render's -o always writes PDF (and refuses a .xlsx path); a workbook is requested with
+    --xlsx, so the flag is chosen from the output path's extension.
+    """
+    flag = "--xlsx" if output.suffix.lower() == ".xlsx" else "-o"
+    cmd = [str(renderer), str(report), "--db", flag, str(output)]
     for p in params:
         cmd += ["-p", p]
     if verbose:
         cmd.append("-v")
     return cmd
+
+
+def output_problem(output: Path) -> str | None:
+    """Why a written file does not match the format its extension promises, or None.
+
+    An .xlsx is a ZIP package (PK\\x03\\x04); a .pdf starts with %PDF. This catches an outdated
+    renderer writing the wrong format into the file.
+    """
+    magic = {".xlsx": b"PK\x03\x04", ".pdf": b"%PDF"}.get(output.suffix.lower())
+    if magic is None or not output.is_file():
+        return None
+    with output.open("rb") as f:
+        head = f.read(len(magic))
+    if head == magic:
+        return None
+    return (
+        f"{output} is not a valid {output.suffix.lower()} file (signature {head.hex(' ')}); "
+        "rebuild the renderer: cargo build --release -p rpt-render-cli"
+    )
 
 
 def main(argv: list | None = None) -> int:
@@ -214,6 +241,10 @@ def main(argv: list | None = None) -> int:
         return 1
 
     if result.returncode == 0:
+        problem = output_problem(output)
+        if problem:
+            error(problem)
+            return 1
         if output.is_file():
             print(f"SUCCESS: wrote {output} ({output.stat().st_size:,} bytes)")
         else:
