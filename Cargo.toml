@@ -127,7 +127,7 @@ tokio-postgres-rustls = { version = "0.14", default-features = false, features =
 rustls-native-certs = "0.8"
 # Test-only: mints a throwaway CA + server certificate for the TLS handshake tests.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
-rusqlite = "0.32"
+rusqlite = "0.41"
 sea-query = { version = "0.32", default-features = false }
 similar = "3"
 # Excel output (rpt-render-xlsx). Pure Rust, no default features; its only zip dependency is shared
